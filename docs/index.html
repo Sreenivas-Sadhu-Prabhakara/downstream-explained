@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>downstream, explained — how a spreadsheet is read to find what a change moves</title>
+<meta name="description" content="How downstream reads an .xlsx file, how it works out what is downstream of the cells you name, which constructs it will not follow and why, and what every finding leaves undecided. Written out in full, with a worked example you can follow cell by cell.">
+<style>
+  :root{
+    --bg:#f4f6f5; --card:#ffffff; --ink:#13201f; --muted:#4f6360;
+    --brand:#0e5c55; --line:#d7e0de; --code:#eef2f1; --gutter:#5b6b68;
+    --flag:#8c1d1d;
+  }
+  @media (prefers-color-scheme:dark){
+    :root{ --bg:#101614; --card:#19211f; --ink:#e9f1ee; --muted:#a6b6b2;
+           --brand:#6fc7ba; --line:#2a3634; --code:#0d1312; --gutter:#9fb0ac;
+           --flag:#f2a0a0; }
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{background:var(--bg); color:var(--ink);
+       font:16px/1.65 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+       font-variant-numeric:tabular-nums}
+  .wrap{max-width:52rem; margin:0 auto; padding:0 1.25rem 5rem}
+  header{padding:3.5rem 0 1rem}
+  h1{font-size:2.2rem; line-height:1.15; letter-spacing:-.02em; margin:.2em 0 .3em}
+  h2{font-size:1.4rem; margin:2.8rem 0 .5rem; border-top:1px solid var(--line); padding-top:1.6rem}
+  h3{font-size:1.05rem; margin:1.6rem 0 .3rem}
+  .lede{color:var(--muted); font-size:1.1rem}
+  section{margin:0}
+  pre{background:var(--code); border:1px solid var(--line); border-radius:.6rem;
+      padding:.9rem 1rem; overflow-x:auto;
+      font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.85rem; line-height:1.55}
+  pre .g{color:var(--gutter)}
+  code{background:var(--code); padding:.1rem .35rem; border-radius:.25rem;
+       font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace; font-size:.9em}
+  table{border-collapse:collapse; width:49.5rem; max-width:49.5rem; font-size:.95rem; margin:.8rem 0}
+  th,td{border-bottom:1px solid var(--line); padding:.45rem .5rem; text-align:left; vertical-align:top}
+  td.n,th.n{text-align:right; white-space:nowrap}
+  blockquote{margin:.6rem 0; padding:.5rem .9rem; border-left:3px solid var(--brand);
+             color:var(--ink); background:var(--card)}
+  .prov{display:inline-block; font-size:.72rem; font-weight:700; letter-spacing:.04em;
+        text-transform:uppercase; border:1px solid currentColor; border-radius:999px;
+        padding:.05rem .45rem; vertical-align:.08em}
+  [data-prov]{font-weight:600}
+  .flag{color:var(--flag); font-weight:700}
+  ul{padding-left:1.15rem}
+  li{margin:.45rem 0}
+  a{color:var(--brand)}
+  footer{color:var(--muted); font-size:.88rem; padding:2.5rem 0 0;
+         border-top:1px solid var(--line); margin-top:3rem}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header>
+  <h1>downstream, explained</h1>
+  <p class="lede">What it reads, how it works out which cells move when you
+  change one, which constructs it refuses to follow and why, and what every
+  finding leaves you not knowing. Written out in full so you can check it
+  against your own file.</p>
+</header>
+
+<!-- 1. the problem, in the vocabulary of the people who have it -------------->
+<section data-section="problem">
+<h2>The problem</h2>
+
+<p>You are about to change one cell in a model somebody built four years ago.
+You click Trace Dependents. An arrow appears. You follow it, click again, get
+another arrow, and after twenty clicks you have a picture of part of the answer
+and no idea how much of it is missing.</p>
+
+<p>Then there are the things that read the cell without being formulas. A chart
+is drawing its series from a range that covers it. A pivot table was built over
+it. It is inside the print area of the sheet somebody sends to the board every
+month. A workbook name points at it. This program names all of those, and says
+where in the file it read each one.</p>
+
+<p>Nothing on this page is a claim about what any other tool finds. That would be
+a claim this program cannot test, and it is not made. What is claimed here is
+what this program prints — and the list of everything it gave up on is part of
+what it prints, so you can check the claim against your own file rather than
+taking it.</p>
+
+<p>And there are the places a trace simply stops. A formula that builds its
+reference with <code>INDIRECT</code> has no reference in the file to follow. A
+column filled down stores its formula once, on the first cell, and the others
+carry nothing but a group number — so a reader that goes by stored text finds one
+cell of the group and quietly misses the rest.</p>
+
+<p>Here is the sample workbook this page works through. It has
+<span data-repro="trace:DEMO-0001:sheets" data-prov="own">3</span> sheets and
+<span data-repro="trace:DEMO-0001:formulas" data-prov="own">21</span> formula
+cells, and every one of the awkward constructs above is in it on purpose:</p>
+
+<pre><span class="g">Inputs</span>
+  C4   100                      <span class="g">← the cell we are about to change</span>
+  D4   =C4*2
+  D5   =D4+1
+  E4   =$C$4*2                  <span class="g">← the master of a shared group, E4:E7</span>
+  E5   <span class="g">(no formula text: the file stores only the group number)</span>
+  E6   <span class="g">(the same)</span>
+  E7   <span class="g">(the same)</span>
+  F4   =INDIRECT("Inputs!C"&amp;4)
+  G4   =OFFSET($C$4,0,0)
+  R4   =BaseInput+1             <span class="g">← a workbook name standing for Inputs!$C$4</span>
+<span class="g">Model</span>
+  A2   =Inputs!C4+Inputs!D4
+  A3   =SUM(Inputs!C:C)
+  A4   =A2*2
+  A5   =IF(Inputs!C4&lt;100,1,0)
+<span class="g">Summary</span>
+  B2   =Model!A2*3</pre>
+
+<p>Change <code>Inputs!C4</code> and this is what moves. The list below is the
+whole of it, and — this is the part that matters — so is the list of places the
+program gave up.</p>
+</section>
+
+<!-- 2. how the answer is worked out, in full ---------------------------------->
+<section data-section="math">
+<h2>How the answer is worked out, in full</h2>
+
+<p>There is no arithmetic to check on paper here. What there is instead is a
+chain of five steps, and every line of a report is the output of one of them.
+You can follow the chain by hand on the workbook above.</p>
+
+<h3>Step 1 — read the file, not the spreadsheet</h3>
+<p>An <code>.xlsx</code> file is a ZIP archive of XML parts. The program opens
+it, reads the sheet order out of <code>xl/workbook.xml</code>, and walks each
+worksheet part once, collecting every cell that carries a formula. It never
+opens the workbook in a spreadsheet application and never recalculates anything:
+what it reports is what is stored.</p>
+
+<h3>Step 2 — put back the formulas the file does not store</h3>
+<p>A column filled down is stored as a <em>shared group</em>: the formula text
+sits on one cell, and every other cell of the group carries the group's number
+and no text at all. In the sample that group is <code>E4:E7</code>. The text is
+on <code>E4</code>; <code>E5</code>, <code>E6</code> and <code>E7</code> store
+nothing.</p>
+<p>The program derives the missing formulas by taking the master's text and
+moving every reference that is not anchored by the distance between the two
+cells. Here the master reads <code>$C$4</code>, which is anchored both ways, so
+all
+<span data-prov="own">3</span> siblings derive the same reference and all
+<span data-prov="own">3</span> of them are downstream of
+<code>Inputs!C4</code>. A reader that went by stored text would have found one.
+Every finding produced this way says the formula was <em>derived</em>, because
+the file has none to quote.</p>
+
+<h3>Step 3 — read each formula left to right</h3>
+<p>Each formula is scanned one character at a time rather than matched against a
+pattern, because a colon inside a quoted sheet name, a bracket group inside a
+structured reference and a cell address that is also a function name all need
+the reader to know where it is. <code>LOG10</code> is a perfectly good cell
+address; it is also a function, and only position tells them apart.</p>
+<p>The scan produces two things: the rectangles the formula reads, and the
+constructs the reader will not follow. Both are kept. A formula can contribute
+to the chain and to the list of gaps at the same time —
+<code>=OFFSET($C$4,0,0)</code> reads <code>$C$4</code>, which is followed, and
+calls <code>OFFSET</code>, which is not.</p>
+
+<h3>Step 4 — walk forward, one step at a time</h3>
+<p>Every reference is a rectangle: a cell is a rectangle one cell wide, a range
+is a rectangle, and a whole column is a rectangle a million rows tall. So the
+walk asks one question over and over — do these two rectangles overlap — instead
+of expanding <code>C:C</code> into a million addresses.</p>
+<p>Step one is every formula whose rectangles overlap the cells you named. Step
+two is every formula that reads one of those, and so on until a step adds
+nothing. In the sample, step
+<span data-prov="own">1</span> is
+<span data-prov="own">10</span> cells and step
+<span data-prov="own">2</span> is
+<span data-prov="own">3</span> more.</p>
+
+<h3>Step 5 — the construct book has the last word</h3>
+<p>Every raw finding is looked up in the construct book. A code that is not in
+it, or whose row has been switched off, is dropped. A code that is in it takes
+that row's tier, its wording, what it says the construct leaves open and what
+can be done about it by hand.</p>
+<p>That last step is not a detail. It is why switching a row off stops the
+findings it explained on the very next trace, with no new version of the
+program: the book is the product, and the code only knows how to notice
+things.</p>
+
+<h3>The worked example</h3>
+<p>Running the sample workbook through those five steps, from
+<span data-repro="trace:DEMO-0001:selection" data-prov="own">Inputs!C4</span>,
+gives three lists.</p>
+
+<p><strong>What it could not follow</strong> —
+<span data-repro="trace:DEMO-0001:unfollowed" data-prov="own">13</span> entries,
+of which
+<span data-repro="trace:DEMO-0001:hidden" data-prov="own">12</span> could be
+hiding a chain. It is printed first, before the answer, because a chain that is
+quietly incomplete is worse than no chain:</p>
+
+<table>
+  <tr><th>Where</th><th>Construct</th><th>Could it be hiding a chain?</th></tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f3:cell">Inputs!F4</code></td>
+    <td><code data-repro="trace:DEMO-0001:f3:code">INDIRECT</code></td>
+    <td class="flag">yes — nothing else in that formula reaches the answer</td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f4:cell">Inputs!H4</code></td>
+    <td><code data-repro="trace:DEMO-0001:f4:code">ARRAY-FORMULA</code></td>
+    <td class="flag">yes</td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f8:cell">Inputs!M4</code></td>
+    <td><code data-repro="trace:DEMO-0001:f8:code">TABLE-REF</code></td>
+    <td class="flag">yes</td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f13:cell">Inputs!G4</code></td>
+    <td><code data-repro="trace:DEMO-0001:f13:code">OFFSET</code></td>
+    <td>no — that cell is in the answer already, through <code>$C$4</code></td>
+  </tr>
+</table>
+
+<p>The difference in the last column is computed, not guessed. A construct sitting
+on a cell the chain already reached cannot have hidden that cell; one sitting on a
+cell outside the chain can be hiding it and everything past it. Only the second
+kind is worth acting on, so the report ranks them that way.</p>
+
+<p><strong>What is downstream</strong> —
+<span data-repro="trace:DEMO-0001:downstream" data-prov="own">13</span> formula
+cells across all three sheets:</p>
+
+<table>
+  <tr><th class="n">Step</th><th>Cell</th><th>Why it is in the answer</th></tr>
+  <tr>
+    <td class="n"><span data-repro="trace:DEMO-0001:f14:depth" data-prov="own">1</span></td>
+    <td><code data-repro="trace:DEMO-0001:f14:cell">Inputs!D4</code></td>
+    <td data-repro="trace:DEMO-0001:f14:detail">reads Inputs!C4, which covers C4</td>
+  </tr>
+  <tr>
+    <td class="n"><span data-repro="trace:DEMO-0001:f18:depth" data-prov="own">1</span></td>
+    <td><code data-repro="trace:DEMO-0001:f18:cell">Inputs!E5</code></td>
+    <td>the shared sibling, derived from the master on <code>E4</code></td>
+  </tr>
+  <tr>
+    <td class="n"><span data-repro="trace:DEMO-0001:f22:depth" data-prov="own">1</span></td>
+    <td><code data-repro="trace:DEMO-0001:f22:cell">Model!A3</code></td>
+    <td data-repro="trace:DEMO-0001:f22:detail">reads Inputs!C:C, which covers C4</td>
+  </tr>
+  <tr>
+    <td class="n"><span data-repro="trace:DEMO-0001:f26:depth" data-prov="own">2</span></td>
+    <td><code data-repro="trace:DEMO-0001:f26:cell">Summary!B2</code></td>
+    <td data-repro="trace:DEMO-0001:f26:detail">reads Model!A2, which covers A2</td>
+  </tr>
+</table>
+
+<p><strong>What sits at the end of the chain</strong> —
+<span data-repro="trace:DEMO-0001:terminals" data-prov="own">8</span> end points.
+These are the things that read cells without being formulas, so no arrow ever
+points at them:</p>
+
+<table>
+  <tr><th>What</th><th>Where</th><th>Read out of</th></tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f27:code">CHART-SERIES</code></td>
+    <td><code data-repro="trace:DEMO-0001:f27:cell">Summary!B2:B5</code></td>
+    <td><code data-repro="trace:DEMO-0001:f27:evidence">Summary!$B$2:$B$5</code></td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f31:code">PIVOT-SOURCE</code></td>
+    <td><code data-repro="trace:DEMO-0001:f31:cell">Model!A1:D20</code></td>
+    <td><code data-repro="trace:DEMO-0001:f31:evidence">ref="A1:D20" sheet="Model"</code></td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f32:code">PRINT-AREA</code></td>
+    <td><code data-repro="trace:DEMO-0001:f32:cell">Summary!A1:D10</code></td>
+    <td><code data-repro="trace:DEMO-0001:f32:evidence">Summary!$A$1:$D$10</code></td>
+  </tr>
+  <tr>
+    <td><code data-repro="trace:DEMO-0001:f34:code">TABLE-RANGE</code></td>
+    <td><code data-repro="trace:DEMO-0001:f34:cell">Model!A2:B6</code></td>
+    <td><code data-repro="trace:DEMO-0001:f34:evidence">ref="A2:B6"</code></td>
+  </tr>
+</table>
+
+<h3>The tier scale</h3>
+<p>Four tiers, and every one of them is about this report and nothing else. The
+scale is deliberately not "how dangerous your spreadsheet is": this program
+cannot see what a workbook is for. What it can say is exactly how much of the
+answer is missing, and why.</p>
+<table>
+  <tr><th class="n">Tier</th><th>Meaning</th></tr>
+  <tr><td class="n">1</td><td>the chain stops here, so something downstream may be missing</td></tr>
+  <tr><td class="n">2</td><td>the chain carries on, and an end point may not be named</td></tr>
+  <tr><td class="n">3</td><td>in the answer, and wider than the formula's author meant</td></tr>
+  <tr><td class="n">4</td><td>read without difficulty</td></tr>
+</table>
+<p>Tier
+<span data-repro="construct:WHOLE-COLUMN-REF:tier" data-prov="own">3</span> is
+the one people are surprised by. <code>=SUM(Inputs!C:C)</code> in the sample is
+downstream of <code>C4</code> — and of every other cell in that column,
+including the empty ones. The chain is right; it is also much wider than
+whoever wrote the formula probably had in mind, and saying so is more use than
+hiding it.</p>
+
+<h3>A selection nothing reads</h3>
+<p>The second sample trace answers about
+<span data-repro="trace:DEMO-0002:selection" data-prov="own">Summary!D9</span>,
+which no formula in the workbook reads. The report says so with
+<span data-repro="trace:DEMO-0002:downstream" data-prov="own">0</span> formulas
+downstream rather than showing an empty list — and it still names the
+<span data-repro="trace:DEMO-0002:terminals" data-prov="own">1</span> end point
+that covers that cell, because a cell nothing reads can still be on a page
+somebody prints.</p>
+</section>
+
+<!-- 3. provenance, per number ------------------------------------------------>
+<section data-section="provenance">
+<h2>Where every number on this page comes from</h2>
+
+<p>Two labels, and every figure above carries exactly one of them. There is no
+third label on this page, and that is the honest thing rather than a gap.</p>
+
+<table>
+  <tr><th>Label</th><th>What it means</th></tr>
+  <tr>
+    <td><span class="prov">your own data</span></td>
+    <td>A number that comes out of the workbook you gave it: a cell address, a
+    count of formulas, a step number. It is true of your file and of nothing
+    else. On this page it is true of the sample workbook, which is made up.</td>
+  </tr>
+  <tr>
+    <td><span class="prov">editable default, uncited</span></td>
+    <td>A round number chosen so a trace finishes and a report stays readable,
+    drawn from nothing and presented as nothing. There are
+    <span data-prov="own">4</span> of them and they are listed below.</td>
+  </tr>
+</table>
+
+<h3>Why nothing here is labelled as a cited source</h3>
+<p>The construct book that ships with this program —
+<span data-repro="corpus:total" data-prov="own">31</span> rows, of which
+<span data-repro="corpus:active" data-prov="own">31</span> are in use — is this
+program's own description of what it does with each construct and of what each
+one leaves you not knowing. It is not quoted from a specification, it does not
+claim to be, and every screen that shows a row says so.</p>
+<p>What <em>is</em> quoted, exactly, is your own file. Every finding carries the
+literal run of characters it was read out of and names the part it came from, so
+you can search for it yourself. The end point on
+<code data-repro="trace:DEMO-0001:f34:cell">Model!A2:B6</code> above quotes
+<code data-repro="trace:DEMO-0001:f34:evidence">ref="A2:B6"</code> out of
+<code data-repro="trace:DEMO-0001:f34:part">xl/tables/table1.xml</code>, and a
+test in the suite asserts that every quoted string really is in the bytes.</p>
+
+<h3>The four uncited defaults</h3>
+<p>These are not drawn from anything. They keep a trace finishing and a report
+readable, they can all be changed, and changing one marks it as yours for
+good.</p>
+<table>
+  <tr><th>Setting</th><th class="n">Ships at</th><th>What it does</th></tr>
+  <tr>
+    <td>Largest workbook it will read</td>
+    <td class="n"><span data-repro="setting:max_workbook_bytes:value" data-prov="default">4000000</span></td>
+    <td>A file over this is not read at all, and the report says so rather than
+    reporting a workbook with nothing in it.</td>
+  </tr>
+  <tr>
+    <td>Most formula cells it reads from one workbook</td>
+    <td class="n"><span data-repro="setting:max_formula_cells:value" data-prov="default">60000</span></td>
+    <td>Reading stops there, and the report names the cell it stopped at.</td>
+  </tr>
+  <tr>
+    <td>Most steps the trace walks forward</td>
+    <td class="n"><span data-repro="setting:max_depth:value" data-prov="default">25</span></td>
+    <td>If the chain is still growing at that step, every cell one step past it
+    is listed as a chain that was cut.</td>
+  </tr>
+  <tr>
+    <td>Most findings one report carries</td>
+    <td class="n"><span data-repro="setting:max_findings_per_report:value" data-prov="default">2000</span></td>
+    <td>A longer report is cut, and it says it was cut. A short list shown as a
+    whole one would be worse than no list.</td>
+  </tr>
+</table>
+
+<h3>What happens when a better default ships</h3>
+<p>Every row of the construct book arrives marked as shipped. Change its
+wording, change its tier, or switch it off, and that row is marked as yours,
+permanently. A later version of this program can correct a row you never
+touched, and will never overwrite one you chose. Nothing anywhere puts a row
+back under its control.</p>
+<p>A trace you have already kept is a snapshot as well: it holds the wording the
+book had on the day it was made, so editing a row changes what the next trace
+says and never what an old one said.</p>
+</section>
+
+<!-- 4. honest limits --------------------------------------------------------->
+<section>
+<h2>Honest limits</h2>
+<ul data-section="limits">
+<li>downstream reads an .xlsx workbook and says what reads the cells you name. It cannot tell you whether changing them is a good idea.</li>
+<li>It reads the file as it is stored. It does not open the workbook in a spreadsheet application, it recalculates nothing, and it says nothing about what any spreadsheet application will show you.</li>
+<li>It will not follow a reference that is worked out while the sheet is calculating, and it lists every one of those by cell address instead of guessing. A chain hidden behind one of them is missing from the answer.</li>
+<li>It reads one file. A link to another workbook is reported and not followed, and nothing on the other side of it can be seen from here.</li>
+<li>It answers within one workbook and says nothing about what reads those cells outside it: a script, a report, a copy somebody keeps.</li>
+<li>It changes nothing. There is no fix, no rewrite and no repair: it reads the file and tells you, and the editing is yours.</li>
+<li>Your workbooks and your kept traces live in one SQLite file on your own machine. Nothing here copies it anywhere, so copying that file is your job.</li>
+</ul>
+</section>
+
+<!-- 5. no leakage ------------------------------------------------------------>
+<section data-section="no-leak">
+<h2>What this page is, and is not</h2>
+
+<p>This page is a plain HTML file. It carries no script, loads no font, fetches
+no image and makes no request of any kind when you open it, so reading it tells
+nobody that you did. It reads the same with JavaScript switched off.</p>
+
+<p>There is no analytics on it, no tracker, no embed and no cookie. It links to
+one place: the program it describes. It does not link to anything else, it is
+not part of a collection, and there is nothing else of its kind to be counted
+against.</p>
+
+<p>The program it describes is the same. It serves its own interface from one
+binary on your own machine, over localhost, and the whole construct book is
+compiled into it. There is no call home, no update check and no account. The
+workbook you point it at is read off your disk and goes nowhere.</p>
+</section>
+
+<footer>
+  downstream, explained. MIT-licensed. The sample workbook on this page is made
+  up: its sheets are called Inputs, Model and Summary and every number in it was
+  invented for this page.
+</footer>
+
+</div>
+</body>
+</html>
